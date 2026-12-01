@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Packaging and test artifacts
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+
+# Keep project Spec Kit skills; ignore other agent-local data
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/*/
+!.agents/skills/*/SKILL.md
