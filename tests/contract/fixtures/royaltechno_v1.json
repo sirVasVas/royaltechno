@@ -1,0 +1,216 @@
+{
+  "contract": {
+    "api_version": "v1",
+    "openapi_revision": "2026-11-08",
+    "base_url": "https://api.royaltechno.cc/v1",
+    "paths": [
+      "/account",
+      "/models",
+      "/jobs",
+      "/jobs/{external_id}",
+      "/jobs/{external_id}/cancel"
+    ],
+    "client_rules": {
+      "poll_with_if_none_match": true,
+      "poll_interval_sec": {"image": 5, "audio": 5, "video": 10, "chain": 30},
+      "max_in_flight_per_key": 20,
+      "rate_limit": {
+        "per_key_rps": 25,
+        "per_key_burst": 100,
+        "per_ip_rps": 50,
+        "per_ip_burst": 200
+      },
+      "retry": {
+        "retry_statuses": [429, 503],
+        "backoff_base_sec": 2,
+        "backoff_max_sec": 60,
+        "jitter_pct": 20,
+        "max_attempts": 6,
+        "queue_full_retry_after_sec": 60
+      },
+      "failure_pause": {
+        "refusals_per_min": 30,
+        "pause_sec": 120
+      }
+    }
+  },
+  "schemas": {
+    "models_response": {
+      "type": "object",
+      "required": ["data"],
+      "properties": {
+        "object": {"type": "string", "const": "models"},
+        "data": {"type": "array", "items": {"$ref": "#/schemas/model"}}
+      },
+      "additionalProperties": false
+    },
+    "model": {
+      "type": "object",
+      "required": [
+        "api_name", "model_id", "display_name", "media_type", "resolution",
+        "resolutions", "pricing_unit", "price_tenths", "duration_options",
+        "prices", "requires_start_image", "start_image_supported",
+        "end_image_supported", "ref_images_max", "ref_video_max",
+        "video_source_max_sec", "video_source_min_sec", "video_edit_supported",
+        "count_max", "aspect_ratios", "duration_flexible", "duration_min",
+        "duration_max", "modes", "prompt_max", "voices", "languages",
+        "voice_settings", "unit_weight", "picture_paused"
+      ],
+      "properties": {
+        "api_name": {"type": "string"},
+        "model_id": {"type": "string"},
+        "display_name": {"type": "string"},
+        "family": {"type": ["string", "null"]},
+        "media_type": {"enum": ["image", "audio", "video"]},
+        "resolution": {"type": "string"},
+        "resolutions": {"type": "array", "items": {"type": "string"}},
+        "pricing_unit": {"enum": ["per_second", "per_clip", "per_image", "per_1k_chars"]},
+        "price_tenths": {"type": "integer", "minimum": 0},
+        "duration_default": {"type": ["integer", "null"]},
+        "duration_options": {"type": "array", "items": {"type": "integer"}},
+        "prices": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "cost_usd_cents": {"type": "integer"},
+              "duration_sec": {"type": ["integer", "null"]},
+              "per_1k_chars": {"type": ["integer", "null"]}
+            }
+          }
+        },
+        "requires_start_image": {"type": "boolean"},
+        "start_image_supported": {"type": "boolean"},
+        "end_image_supported": {"type": "boolean"},
+        "ref_images_max": {"type": "integer"},
+        "ref_video_max": {"type": "integer"},
+        "video_source_max_sec": {"type": "number"},
+        "video_source_min_sec": {"type": "number"},
+        "video_edit_supported": {"type": "boolean"},
+        "count_max": {"type": "integer"},
+        "aspect_ratios": {"type": "array", "items": {"type": "string"}},
+        "duration_flexible": {"type": "boolean"},
+        "duration_min": {"type": "integer"},
+        "duration_max": {"type": "integer"},
+        "end_image_duration_max": {"type": ["integer", "null"]},
+        "modes": {"type": "array", "items": {"type": "string"}},
+        "prompt_max": {"type": "integer"},
+        "voices": {"type": "array"},
+        "languages": {"type": "array"},
+        "voice_settings": {"type": "object"},
+        "unit_weight": {"type": "number"},
+        "picture_paused": {"type": "boolean"}
+      }
+    },
+    "account": {
+      "type": "object",
+      "required": [
+        "balance_usd_cents", "balance_usd", "key", "plans", "unlimited",
+        "daily", "allowances", "limits"
+      ],
+      "properties": {
+        "balance_usd_cents": {"type": "integer"},
+        "balance_usd": {"type": "number"},
+        "key": {"type": "object"},
+        "plans": {"type": "array"},
+        "unlimited": {"type": "object"},
+        "daily": {"type": "object"},
+        "allowances": {"type": "object"},
+        "limits": {"type": "object"}
+      }
+    },
+    "job": {
+      "type": "object",
+      "required": ["id", "status"],
+      "properties": {
+        "id": {"type": "string"},
+        "status": {"enum": ["queued", "processing", "succeeded", "failed", "canceled"]},
+        "cost_usd_cents": {"type": "integer", "minimum": 0},
+        "urls": {"type": "array"},
+        "output": {"type": ["object", "null"]},
+        "notice": {"type": ["object", "null"]},
+        "error": {"type": ["object", "null"]},
+        "completed_at": {"type": ["string", "null"]},
+        "queue_position": {"type": ["integer", "null"]},
+        "retrying": {"type": "boolean"}
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["type", "code", "message"],
+      "properties": {
+        "type": {"type": "string"},
+        "code": {"type": "string"},
+        "message": {"type": "string"},
+        "param": {"type": ["string", "null"]},
+        "request_id": {"type": ["string", "null"]},
+        "data": {"type": ["object", "null"]}
+      }
+    }
+  },
+  "account": {
+    "balance_usd_cents": 2500,
+    "balance_usd": 25,
+    "key": {"id": "key-example"},
+    "plans": [],
+    "unlimited": {},
+    "daily": {},
+    "allowances": {},
+    "limits": {
+      "requests_per_sec": 25,
+      "burst": 100,
+      "recommended_max_in_flight": 20,
+      "wallet_concurrency": 10
+    }
+  },
+  "models": {
+    "object": "models",
+    "data": [
+      {
+        "api_name": "image-model",
+        "model_id": "image-model-auto",
+        "display_name": "Image Model",
+        "family": "image",
+        "media_type": "image",
+        "resolution": "auto",
+        "resolutions": ["auto", "2k"],
+        "pricing_unit": "per_image",
+        "price_tenths": 20,
+        "duration_options": [],
+        "prices": [{"cost_usd_cents": 2, "duration_sec": null, "per_1k_chars": null}],
+        "requires_start_image": false,
+        "start_image_supported": true,
+        "end_image_supported": false,
+        "ref_images_max": 10,
+        "ref_video_max": 0,
+        "video_source_max_sec": 0,
+        "video_source_min_sec": 0,
+        "video_edit_supported": false,
+        "count_max": 4,
+        "aspect_ratios": ["landscape", "portrait"],
+        "duration_flexible": false,
+        "duration_min": 0,
+        "duration_max": 0,
+        "modes": ["t2i", "i2i"],
+        "prompt_max": 400,
+        "voices": [],
+        "languages": [],
+        "voice_settings": {},
+        "unit_weight": 1,
+        "picture_paused": false
+      }
+    ]
+  },
+  "jobs": {
+    "queued": {"id": "job-queued", "status": "queued", "cost_usd_cents": 0},
+    "processing": {"id": "job-running", "status": "processing"},
+    "succeeded": {"id": "job-done", "status": "succeeded", "urls": [], "output": {}},
+    "failed": {"id": "job-failed", "status": "failed", "error": {"type": "job_error", "code": "generation_failed", "message": "Generation failed"}},
+    "canceled": {"id": "job-canceled", "status": "canceled"}
+  },
+  "errors": {
+    "queue_full": {"error": {"type": "request_error", "code": "queue_full", "message": "Queue is full"}},
+    "too_many_requests": {"error": {"type": "request_error", "code": "too_many_requests", "message": "Rate limit exceeded"}},
+    "model_unavailable": {"error": {"type": "request_error", "code": "model_unavailable", "message": "Model unavailable", "param": "input.resolution"}}
+  }
+}

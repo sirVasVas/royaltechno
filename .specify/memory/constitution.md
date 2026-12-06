@@ -3,7 +3,7 @@
 ## Core Principles
 
 ### I. Python Compatibility
-Runtime code MUST support Python 3.11 and newer, matching the `requires-python`
+Runtime code MUST support Python 3.13 and newer, matching the `requires-python`
 value in `pyproject.toml`. Syntax and standard-library APIs MUST remain available
 on the oldest supported Python version.
 
@@ -101,7 +101,7 @@ feature specification.
 
 ## Additional Constraints
 
-The supported runtime baseline is Python 3.11 or newer. Development dependencies
+The supported runtime baseline is Python 3.13 or newer. Development dependencies
 belong in the `dev` optional extra. RoyalTechno API model capabilities, pricing,
 and account limits can change; client behavior MUST use live API data where the
 contract provides it instead of treating documentation examples as current
@@ -124,4 +124,4 @@ principle changes, the minor version for new or materially expanded principles,
 and the patch version for clarifications. Changes MUST be reviewed for alignment
 with the constitution and its affected specifications.
 
-**Version**: 2.5.0 | **Ratified**: 2026-12-01 | **Last Amended**: 2026-12-02
+**Version**: 2.5.1 | **Ratified**: 2026-12-01 | **Last Amended**: 2026-12-02

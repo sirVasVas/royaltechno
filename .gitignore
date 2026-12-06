@@ -8,6 +8,9 @@ __pycache__/
 venv/
 ENV/
 
+# Local RoyalTechno credentials
+.royaltechno-env.sh
+
 # Packaging and test artifacts
 build/
 dist/
