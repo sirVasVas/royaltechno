@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Agent-facing RoyalTechno API v1 command line client."
 readme = "README.md"
 requires-python = ">=3.13"
-license = { text = "Proprietary" }
+license = { file = "LICENSE" }
 authors = []
 dependencies = ["httpx>=0.27,<1"]
 

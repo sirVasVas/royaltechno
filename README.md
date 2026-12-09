@@ -202,3 +202,7 @@ moving on:
 The project requires Python 3.13 or newer. The Spec Kit CLI requires Python
 3.11 or newer. To install the CLI when you need its project-management commands,
 use `uv tool install specify-cli`.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
