@@ -54,9 +54,16 @@ class Scheduler:
     supports_dispatch_hook = True
 
     def __init__(
-        self, api: RoyalTechnoAPI, state: StateStore, policy: Policy, api_key: str
+        self,
+        api: RoyalTechnoAPI,
+        state: StateStore,
+        policy: Policy,
+        api_key: str,
+        recorder=None,
     ):
         self.api = api
+        self.recorder = recorder
+        self._diagnostic_wait_reason: str | None = None
         self.state = state
         self.policy = policy
         self.key_hash = key_fingerprint(api_key)
@@ -188,10 +195,16 @@ class Scheduler:
         on_queue_full: Callable[[APIError], None] | None = None,
     ):
         attempts = 0
+        if self.recorder is not None:
+            self.recorder.context.request_sequence += 1
+            request_sequence = self.recorder.context.request_sequence
+            self.recorder.context.attempt = 0
+        else:
+            request_sequence = None
         max_attempts = max(1, self.policy.max_attempts)
         while True:
             try:
-                return self._request_once(
+                result = self._request_once(
                     method,
                     path,
                     json_body=json_body,
@@ -204,6 +217,16 @@ class Scheduler:
                     on_queue_full=on_queue_full,
                     wait_for_poll_due=attempts > 0,
                 )
+                if self.recorder is not None:
+                    self.recorder.emit(
+                        "request_result",
+                        "dispatch",
+                        "data",
+                        details={"source": "upstream"},
+                        request_sequence=request_sequence,
+                        attempt=attempts + 1,
+                    )
+                return result
             except APIError as exc:
                 code = str(exc.details.get("code", ""))
                 retryable = method.upper() == "GET" and (
@@ -217,8 +240,37 @@ class Scheduler:
                     or exc.status_code not in self.policy.statuses
                     or attempts + 1 >= max_attempts
                 ):
+                    if self.recorder is not None:
+                        self.recorder.emit(
+                            "request_result",
+                            "dispatch",
+                            "error",
+                            level="error",
+                            details={
+                                "source": "upstream",
+                                "code": exc.details.get("code"),
+                                "http_status": exc.status_code,
+                                "retry_decision": "stop",
+                            },
+                            request_sequence=request_sequence,
+                            attempt=attempts + 1,
+                        )
                     raise
                 attempts += 1
+                if self.recorder is not None:
+                    self.recorder.emit(
+                        "retry_scheduled",
+                        "dispatch",
+                        "deferred",
+                        level="warning",
+                        details={
+                            "source": "upstream",
+                            "code": exc.details.get("code"),
+                            "retry_decision": "retry",
+                        },
+                        request_sequence=request_sequence,
+                        attempt=attempts,
+                    )
 
     def _request_once(
         self,
@@ -324,6 +376,12 @@ class Scheduler:
                             else:
                                 due_in = 0
                             if due_in > 0:
+                                self._record_wait(
+                                    "poll_interval",
+                                    due_in,
+                                    limit_name="poll_interval_sec",
+                                    limit_value=self.poll_interval(poll_media),
+                                )
                                 if not wait_for_poll_due:
                                     snapshot = (
                                         cached["snapshot"]
@@ -365,6 +423,28 @@ class Scheduler:
                                         raise expired_error from exc
                                 if on_dispatch is not None:
                                     on_dispatch()
+                                if self.recorder is not None:
+                                    if self._diagnostic_wait_reason:
+                                        self.recorder.emit(
+                                            "resumed",
+                                            "dispatch",
+                                            "started",
+                                            details={
+                                                "source": "local",
+                                                "reason": self._diagnostic_wait_reason,
+                                            },
+                                            request_sequence=self.recorder.context.request_sequence,
+                                        )
+                                        self._diagnostic_wait_reason = None
+                                    self.recorder.emit(
+                                        "dispatch_attempt",
+                                        "dispatch",
+                                        "started",
+                                        details={"source": "upstream"},
+                                        request_sequence=self.recorder.context.request_sequence,
+                                        attempt=self.recorder.context.attempt + 1,
+                                    )
+                                    self.recorder.context.attempt += 1
                                 if (
                                     minimum_budget > 0
                                     and deadline is not None
@@ -503,11 +583,23 @@ class Scheduler:
             ),
         )
         if shared_wait:
+            self._record_wait(
+                "rate_limit",
+                shared_wait,
+                limit_name="requests_per_sec",
+                limit_value=min(self.policy.key_rps, self.policy.ip_rps),
+            )
             return shared_wait
         endpoint_key = f"{self.key_hash}:{path}"
         pause = self._get("endpoint_pauses", {}).get(endpoint_key, 0)
         pause_wait = self._clocked_pause_wait("endpoint_pauses", endpoint_key, pause)
         if pause_wait:
+            self._record_wait(
+                "rate_limit",
+                pause_wait,
+                limit_name="requests_per_sec",
+                limit_value=min(self.policy.key_rps, self.policy.ip_rps),
+            )
             return pause_wait
         backoff_key = f"{self.key_hash}:{path}"
         backoff_deadlines = self._get("backoff_deadlines", {})
@@ -517,28 +609,31 @@ class Scheduler:
             backoff_deadlines.get(backoff_key, self.backoff_until(path)),
         )
         if backoff_wait:
+            self._record_wait("retry_backoff", backoff_wait)
             return backoff_wait
         # Retire the wall-clock compatibility record too. Otherwise the next
         # token-budget check can mistake it for an unanchored legacy pause.
         self._retire_backoff_deadline(path)
         context = self.state.get_key_context(self.key_hash) or {}
         live = context.get("limits") or {}
+        key_rate = min(
+            self.policy.key_rps,
+            _valid_rate(live.get("requests_per_sec"), self.policy.key_rps),
+        )
+        ip_rate = min(
+            self.policy.ip_rps,
+            _valid_rate(live.get("ip_requests_per_sec"), self.policy.ip_rps),
+        )
         try:
             rate_wait = self.state.consume_rate_tokens(
                 self.key_hash,
                 time.time(),
-                key_rate=min(
-                    self.policy.key_rps,
-                    _valid_rate(live.get("requests_per_sec"), self.policy.key_rps),
-                ),
+                key_rate=key_rate,
                 key_burst=min(
                     self.policy.key_burst,
                     _valid_rate(live.get("burst"), self.policy.key_burst),
                 ),
-                ip_rate=min(
-                    self.policy.ip_rps,
-                    _valid_rate(live.get("ip_requests_per_sec"), self.policy.ip_rps),
-                ),
+                ip_rate=ip_rate,
                 ip_burst=min(
                     self.policy.ip_burst,
                     _valid_rate(live.get("ip_burst"), self.policy.ip_burst),
@@ -547,7 +642,45 @@ class Scheduler:
             )
         except StateDeadlineExpired as exc:
             raise expired_error from exc
+        if rate_wait:
+            self._record_wait(
+                "rate_limit",
+                rate_wait,
+                limit_name="requests_per_sec",
+                limit_value=min(key_rate, ip_rate),
+            )
         return rate_wait
+
+    def _record_wait(
+        self,
+        reason: str,
+        delay: float,
+        *,
+        limit_name: str | None = None,
+        limit_value: float | None = None,
+    ) -> None:
+        if not self.recorder or delay <= 0 or self._diagnostic_wait_reason == reason:
+            return
+        self._diagnostic_wait_reason = reason
+        resume_condition = {
+            "rate_limit": "rate_limit_elapsed",
+            "poll_interval": "poll_interval_elapsed",
+            "retry_backoff": "retry_deadline",
+        }[reason]
+        self.recorder.emit(
+            "deferred",
+            "dispatch" if reason != "poll_interval" else "poll",
+            "deferred",
+            details={
+                "source": "local",
+                "reason": reason,
+                "delay_sec": delay,
+                "resume_condition": resume_condition,
+                "limit_name": limit_name,
+                "limit_value": limit_value,
+            },
+            request_sequence=self.recorder.context.request_sequence,
+        )
 
     def _record_backoff(self, error: APIError, path: str) -> None:
         code = str(error.details.get("code", ""))

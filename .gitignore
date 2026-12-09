@@ -10,6 +10,7 @@ ENV/
 
 # Local RoyalTechno credentials
 .royaltechno-env.sh
+.env*
 
 # Packaging and test artifacts
 build/
@@ -22,6 +23,9 @@ htmlcov/
 
 # Editors and operating systems
 .DS_Store
+Thumbs.db
+*.tmp
+*.swp
 .idea/
 .vscode/
 

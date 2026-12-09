@@ -9,6 +9,7 @@ import random
 import time
 import uuid
 from datetime import UTC, datetime
+from functools import wraps
 from typing import Any
 from urllib.parse import quote
 
@@ -47,6 +48,135 @@ class DispatchCapacityBlocked(Exception):
     """The active shared policy changed after initial submission admission."""
 
 
+def _record_operation(stage: str):
+    def decorate(function):
+        @wraps(function)
+        def wrapped(self, *args, **kwargs):
+            try:
+                result = function(self, *args, **kwargs)
+            except Exception as exc:
+                if self.recorder is not None:
+                    code = getattr(exc, "code", None)
+                    source = (
+                        "upstream"
+                        if isinstance(exc, APIError)
+                        else "local"
+                        if isinstance(exc, LocalError)
+                        else "transport"
+                    )
+                    details = {
+                        "source": source,
+                        "code": code
+                        or (
+                            exc.details.get("code")
+                            if isinstance(exc, APIError)
+                            else "unknown"
+                        ),
+                        "retry_decision": "stop",
+                    }
+                    status_code = getattr(exc, "status_code", None)
+                    if status_code is not None:
+                        details["http_status"] = status_code
+                    self.recorder.emit(
+                        "validation_result",
+                        stage,
+                        "error",
+                        level="error",
+                        details=details,
+                    )
+                raise
+            if self.recorder is not None:
+                if isinstance(result, dict):
+                    idempotency_key = result.get("idempotency_key")
+                    job_id = result.get("job_id")
+                    if idempotency_key or job_id:
+                        self.recorder.bind(
+                            idempotency_key=idempotency_key, job_id=job_id
+                        )
+                    diagnostic = result.pop("_diagnostic", None)
+                    outcome = result.get("outcome", "error")
+                    if stage == "state" and "outcome" not in result:
+                        outcome = "data"
+                    job = result.get("job")
+                    if outcome == "job_state" and isinstance(job, dict):
+                        outcome = job.get("status", "unknown")
+                    if outcome not in {
+                        "data",
+                        "accepted",
+                        "queued",
+                        "processing",
+                        "succeeded",
+                        "failed",
+                        "canceled",
+                        "deferred",
+                        "unchanged",
+                        "ambiguous",
+                        "wait_timeout",
+                        "error",
+                        "reconciled",
+                        "started",
+                    }:
+                        outcome = "error"
+                    event_type = (
+                        "deferred"
+                        if outcome == "deferred"
+                        else "job_observed"
+                        if stage in {"poll", "cancel", "reconcile"}
+                        else "request_result"
+                        if stage == "state" or stage == "input"
+                        else "validation_result"
+                    )
+                    details = {"source": "upstream" if stage == "state" else "local"}
+                    if isinstance(diagnostic, dict):
+                        details.update(diagnostic)
+                    condition = result.get("condition")
+                    if condition in {"capacity_available", "model_available"}:
+                        details["condition"] = condition
+                        details["resume_condition"] = condition
+                        details["reason"] = (
+                            "queue_capacity"
+                            if condition == "capacity_available"
+                            else "model_unavailable"
+                        )
+                    resume_at = result.get("not_before")
+                    if isinstance(resume_at, str):
+                        details["resume_at"] = resume_at
+                    error = result.get("error")
+                    if not isinstance(error, dict) and isinstance(job, dict):
+                        error = job.get("error")
+                        if isinstance(error, dict):
+                            details["source"] = "upstream"
+                    if isinstance(error, dict):
+                        details["code"] = error.get("code")
+                    if event_type == "job_observed":
+                        details["message"] = "job state observed"
+                        observation = result.get("observation")
+                        if observation in {
+                            "cached",
+                            "not_modified",
+                            "fresh",
+                            "unchanged",
+                        }:
+                            details["observation"] = observation
+                    elif event_type == "validation_result":
+                        details["message"] = "input accepted"
+                    elif event_type == "request_result":
+                        details["message"] = "request completed"
+                    if idempotency_key or job_id:
+                        self.recorder.emit(
+                            "submission_bound",
+                            "admission",
+                            outcome,
+                            details={"source": "local"},
+                        )
+                    self.recorder.emit(event_type, stage, outcome, details=details)
+            return result
+
+        return wrapped
+
+    return decorate
+
+
 _V1_INPUT_FIELDS = frozenset(
     {
         "prompt",
@@ -71,14 +201,22 @@ _V1_INPUT_FIELDS = frozenset(
 
 class JobService:
     def __init__(
-        self, scheduler: Scheduler, state: StateStore, policy: Policy, api_key: str
+        self,
+        scheduler: Scheduler,
+        state: StateStore,
+        policy: Policy,
+        api_key: str,
+        recorder=None,
     ):
         self.scheduler, self.state, self.policy = scheduler, state, policy
         self.key_hash = key_fingerprint(api_key)
+        self.recorder = recorder
 
+    @_record_operation("state")
     def models(self):
         return self.scheduler.request("GET", "/models")[1]
 
+    @_record_operation("state")
     def account(self):
         payload = self.scheduler.request("GET", "/account")[1]
         account_data = (
@@ -132,9 +270,24 @@ class JobService:
             self.scheduler.set_account_scope(str(identity))
         return payload
 
+    @_record_operation("input")
     def submit(self, body: dict[str, Any], idem_key: str | None = None):
         _validate_input(body)
+        if self.recorder is not None:
+            self.recorder.emit(
+                "validation_result",
+                "input",
+                "data",
+                details={"source": "local", "message": "input accepted"},
+            )
         key = idem_key or new_idempotency_key()
+        if self.recorder is not None:
+            try:
+                parsed_key = uuid.UUID(key)
+            except (ValueError, AttributeError):
+                parsed_key = None
+            if parsed_key is not None and parsed_key.version == 4:
+                self.recorder.context.idempotency_key = key
         with self.state.submission_lock(key):
             return self._submit_locked(body, key, allow_create=idem_key is None)
 
@@ -307,7 +460,7 @@ class JobService:
                         **limits,
                     )
                 except SubmissionDeferredError as exc:
-                    return self._capacity_deferred(key, exc)
+                    return self._capacity_deferred(key, exc, limits)
             elif not self.state.retry_fits_capacity(
                 key,
                 account_scope=account_identity,
@@ -315,7 +468,7 @@ class JobService:
                 **limits,
             ):
                 self.state.defer_submission_if_resolved(key)
-                return self._capacity_deferred(key)
+                return self._capacity_deferred(key, limits=limits)
         attempts = (existing["attempts"] if existing else 0) + 1
         while True:
             dispatch_context: dict[str, bool] = {}
@@ -332,7 +485,7 @@ class JobService:
                 return _queue_barrier_deferred(key, exc.barrier)
             except DispatchCapacityBlocked:
                 self.state.defer_queue_blocked_submission(key)
-                return self._capacity_deferred(key)
+                return self._capacity_deferred(key, limits=limits)
             except APIError as exc:
                 code = str(exc.details.get("code", ""))
                 prior_ambiguity = dispatch_context.get("prior_ambiguity", False)
@@ -346,6 +499,9 @@ class JobService:
                         "condition": "capacity_available",
                         "idempotency_key": key,
                         "not_before": _rfc3339(not_before),
+                        "_diagnostic": _defer_diagnostic(
+                            "queue_capacity", "capacity_available", not_before
+                        ),
                     }
                     return result
                 retryable = (
@@ -424,6 +580,27 @@ class JobService:
                     jitter = delay * self.policy.jitter_pct / 100
                     delay = max(delay + random.uniform(-jitter, jitter), retry_after)
                 self.state.update_submission(key, state="retry_wait", attempts=attempts)
+                if self.recorder is not None:
+                    # The attempt number is planned. The request sequence ties
+                    # this decision to the response that triggered it; only a
+                    # later dispatch event can confirm that another POST began.
+                    self.recorder.emit(
+                        "retry_scheduled",
+                        "dispatch",
+                        "deferred",
+                        level="warning",
+                        details={
+                            "source": "upstream",
+                            "code": code,
+                            "retry_decision": "retry",
+                            "reason": "rate_limit"
+                            if exc.status_code == 429
+                            else "retry_backoff",
+                            "delay_sec": delay,
+                        },
+                        request_sequence=self.recorder.context.request_sequence or None,
+                        attempt=attempts + 1,
+                    )
                 time.sleep(delay)
                 try:
                     model, account = self._validate_live(body)
@@ -446,7 +623,7 @@ class JobService:
                     **limits,
                 ):
                     self.state.defer_submission_if_resolved(key)
-                    return self._capacity_deferred(key)
+                    return self._capacity_deferred(key, limits=limits)
                 attempts += 1
         if not is_job_snapshot(snapshot):
             self.state.update_submission(key, state="ambiguous")
@@ -773,20 +950,35 @@ class JobService:
             "error": details,
         }
 
-    def _capacity_deferred(self, key, error=None):
+    def _capacity_deferred(self, key, error=None, limits=None):
+        caps = [
+            value
+            for value in (limits or {}).values()
+            if type(value) is int and value > 0
+        ]
         return {
             "outcome": "deferred",
             "idempotency_key": key,
             "condition": "capacity_available",
+            "_diagnostic": {
+                "source": "local",
+                "reason": "queue_capacity",
+                "resume_condition": "capacity_available",
+                **(
+                    {"limit_name": "in_flight_cap", "limit_value": min(caps)}
+                    if caps
+                    else {}
+                ),
+            },
             "error": {
                 "code": "capacity_unavailable",
                 "message": str(error or "Updated live limits do not allow submission"),
             },
         }
 
+    @_record_operation("poll")
     def status(self, job_id: str, *, wait_timeout: float | None = None):
-        if not job_id:
-            raise LocalError("invalid_job_id", "Job ID is required")
+        _require_job_id(job_id)
         cached = self.state.find_job(job_id, self.key_hash)
         if cached:
             _require_job_snapshot(cached["snapshot"], job_id)
@@ -866,7 +1058,9 @@ class JobService:
             "observation": "fresh",
         }
 
+    @_record_operation("poll")
     def wait(self, job_id: str, timeout: float):
+        _require_job_id(job_id)
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -899,7 +1093,9 @@ class JobService:
                     "Wait deadline expired before a terminal state was observed",
                 )
 
+    @_record_operation("cancel")
     def cancel(self, job_id: str):
+        _require_job_id(job_id)
         cached = self.state.find_job(job_id, self.key_hash)
         if cached:
             _require_job_snapshot(cached["snapshot"], job_id)
@@ -930,6 +1126,7 @@ class JobService:
             "observation": "fresh",
         }
 
+    @_record_operation("reconcile")
     def reconcile(
         self,
         idem_key: str,
@@ -1656,11 +1853,34 @@ def _queue_barrier_deferred(key: str, barrier: dict[str, Any]) -> dict[str, Any]
         "idempotency_key": key,
         "condition": "capacity_available",
         "not_before": _rfc3339(barrier["not_before"]),
+        "_diagnostic": _defer_diagnostic(
+            "queue_capacity", "capacity_available", barrier["not_before"]
+        ),
         "error": {
             "code": "queue_full",
             "message": "Queue capacity must be confirmed before another submission",
         },
     }
+
+
+def _defer_diagnostic(reason: str, condition: str, resume_at: float) -> dict[str, Any]:
+    return {
+        "source": "upstream",
+        "reason": reason,
+        "resume_condition": condition,
+        "resume_at": _rfc3339(resume_at),
+        "delay_sec": max(0.0, resume_at - time.time()),
+    }
+
+
+def _require_job_id(job_id: str) -> None:
+    if (
+        not isinstance(job_id, str)
+        or not job_id
+        or len(job_id) > 256
+        or any(ord(char) < 32 or ord(char) == 127 for char in job_id)
+    ):
+        raise LocalError("invalid_job_id", "Job ID is invalid")
 
 
 def _account_limits(account_data: dict[str, Any]) -> dict[str, Any]:

@@ -3,14 +3,35 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 import pytest
 
 import royaltechno.state as state_module
+
+
+@pytest.fixture
+def history_context(tmp_path, monkeypatch):
+    """Use isolated durable history and deterministic wall/monotonic clocks."""
+    from royaltechno.history import HistoryStore
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("ROYALTECHNO_STATE_DIR", str(state_dir))
+    wall = [1_800_000_000.0]
+    mono = [500.0]
+    monkeypatch.setattr(time, "time", lambda: wall[0])
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+    return {
+        "store": HistoryStore(),
+        "wall": wall,
+        "monotonic": mono,
+        "operation_id": str(uuid4()),
+    }
 
 
 @pytest.fixture(autouse=True)

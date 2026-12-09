@@ -8,6 +8,8 @@ from threading import Event, Thread
 import httpx
 
 from royaltechno.api_v1 import APIError
+from royaltechno.diagnostics import DiagnosticRecorder, OperationContext
+from royaltechno.history import HistoryStore
 from royaltechno.job_service import JobService, LocalError
 from royaltechno.policy import Policy
 from royaltechno.state import StateStore, key_fingerprint
@@ -62,11 +64,16 @@ def test_retry_delay_and_same_uuid(monkeypatch, tmp_path):
     monkeypatch.setattr("royaltechno.job_service.time.sleep", delays.append)
     scheduler = RetryScheduler()
     state = StateStore(tmp_path / "state.db")
+    recorder = DiagnosticRecorder(
+        HistoryStore(tmp_path / "history.sqlite3"), OperationContext("submit")
+    )
+    recorder.start()
     service = JobService(
         scheduler,
         state,
         Policy(jitter_pct=0, max_attempts=3),
         "api-key",
+        recorder,
     )
     result = service.submit({"model": "m", "input": {"prompt": "test"}})
     posts = [call for call in scheduler.calls if call[1] == "/jobs"]
@@ -77,6 +84,17 @@ def test_retry_delay_and_same_uuid(monkeypatch, tmp_path):
     assert len(set(keys)) == 1
     assert len([call for call in scheduler.calls if call[1] == "/models"]) == 3
     assert len([call for call in scheduler.calls if call[1] == "/account"]) == 3
+    recorder.finish("accepted")
+    events = recorder.store.query(
+        "operation_id", recorder.context.operation_id, scope_hash=None
+    )["events"]
+    retries = [event for event in events if event["event_type"] == "retry_scheduled"]
+    assert [event["details"]["delay_sec"] for event in retries] == [2.0, 4.0]
+    assert [event["attempt"] for event in retries] == [2, 3]
+    assert [event["details"]["reason"] for event in retries] == [
+        "rate_limit",
+        "retry_backoff",
+    ]
 
 
 def test_queue_full_is_deferred_without_retry(tmp_path):
@@ -101,6 +119,40 @@ def test_queue_full_is_deferred_without_retry(tmp_path):
     assert result["outcome"] == "deferred"
     assert scheduler.posts == 1
     assert not state.has_active_reservation(result["idempotency_key"])
+
+
+def test_queue_full_service_emits_safe_capacity_deferral(tmp_path):
+    class FullQueue(RetryScheduler):
+        def request(self, method, path, **kwargs):
+            if path == "/jobs":
+                self.posts += 1
+                error = APIError(
+                    {"error": {"code": "queue_full", "message": "secret"}}, 429
+                )
+                error.retry_after = "4"
+                raise error
+            return super().request(method, path, **kwargs)
+
+    recorder = DiagnosticRecorder(
+        HistoryStore(tmp_path / "history.sqlite3"), OperationContext("submit")
+    )
+    recorder.start()
+    state = StateStore(tmp_path / "state.db")
+    service = JobService(FullQueue(), state, Policy(), "api-key", recorder)
+    result = service.submit({"model": "m", "input": {"prompt": "test"}})
+    assert result["outcome"] == "deferred"
+    assert "_diagnostic" not in result
+    recorder.finish("deferred")
+    events = recorder.store.query(
+        "operation_id", recorder.context.operation_id, scope_hash=None
+    )["events"]
+    details = next(
+        event["details"] for event in events if event["event_type"] == "deferred"
+    )
+    assert details["reason"] == "queue_capacity"
+    assert details["resume_condition"] == "capacity_available"
+    assert details["delay_sec"] >= 0
+    assert "secret" not in str(details)
 
 
 def test_queue_barrier_deferrals_release_reservations_but_keep_ambiguity(tmp_path):
